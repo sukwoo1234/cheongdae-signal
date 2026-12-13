@@ -15,6 +15,8 @@ import { SeasonBoundary } from "@/components/SeasonBoundary";
 import type { BoardCard, Gender, SessionState, MyCard, MyMatch, SlotState } from "@/lib/types";
 import { isContactType, type ContactType } from "@/lib/validation/contact";
 
+const SYNC_NOTICE = "선택 결과를 아직 확인하지 못했어요. 연결을 확인한 뒤 ‘내 매칭’에서 먼저 확인해주세요.";
+
 export default function BoardPage() {
   return <SeasonBoundary><BoardContent /></SeasonBoundary>;
 }
@@ -31,7 +33,9 @@ function BoardContent() {
   const [loadFailed, setLoadFailed] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [targetGender, setTargetGender] = useState<Gender | null>(null);
-  const revealNeedsSync = useRef(false);
+  const ledgerState = useRef<"initial" | "initial-unavailable" | "counted" | "recovering">("initial");
+  const revealInFlight = useRef(false);
+  const loadSeqRef = useRef(0);
   const router = useRouter();
 
   const loadSession = useCallback(async () => {
@@ -51,15 +55,19 @@ function BoardContent() {
   }, [router]);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     const [sRes, mc, mm] = await Promise.all([
       fetch("/api/session"),
       fetch("/api/cards/me").then((r) => (r.ok ? r.json() : { card: null })),
-      fetch("/api/matches/me").then((r) => (r.ok ? r.json() : { matches: [], slot: null })),
+      // A failed read is not an empty history. Keep the last known count.
+      fetch("/api/matches/me").then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     if (sRes.status === 401 || sRes.status === 403) {
       router.replace("/");
       return;
     }
+    // A newer refresh or a completed choice supersedes both errors and data.
+    if (seq !== loadSeqRef.current) return;
     if (!sRes.ok) {
       // 예전에는 에러 응답 객체를 그대로 state에 넣어서, 렌더 중
       // state.config.threshold_male 접근이 TypeError로 터졌다.
@@ -67,16 +75,27 @@ function BoardContent() {
       return;
     }
     const s: SessionState = await sRes.json();
-    const ledgerSynced = mm.slot && Number.isFinite(mm.slot.remaining) && mm.slot.remaining >= 0;
-    if (revealNeedsSync.current && !ledgerSynced) {
-      setError("선택 결과를 아직 확인하지 못했어요. 연결을 확인한 뒤 ‘내 매칭’에서 먼저 확인해주세요.");
-      return;
-    }
-    if (ledgerSynced) revealNeedsSync.current = false;
+    if (seq !== loadSeqRef.current) return;
     setLoadFailed(false);
     setSessionState(s);
     setTargetGender((current) => current ?? (s.viewer_gender === "M" ? "F" : "M"));
     setMyCard(mc.card ?? null);
+
+    const remaining = mm?.slot?.remaining;
+    const ledgerSynced = Number.isInteger(remaining) && remaining >= 0;
+    // Only use match history as a fallback before this board has reported a count.
+    const beforeCount = ledgerState.current === "initial" || ledgerState.current === "initial-unavailable";
+    const matchesOnly = beforeCount && mm?.slot == null && Array.isArray(mm?.matches);
+    if (!ledgerSynced && !matchesOnly) {
+      ledgerState.current = beforeCount ? "initial-unavailable" : "recovering";
+      setHasUsedSlot(true);
+      setError(SYNC_NOTICE);
+      return;
+    }
+    if (ledgerState.current === "recovering" || ledgerState.current === "initial-unavailable") {
+      setError((message) => (message === SYNC_NOTICE ? null : message));
+    }
+    ledgerState.current = ledgerSynced ? "counted" : "initial";
     setSlot(mm.slot ?? null);
     setHasUsedSlot(mm.slot ? mm.slot.remaining <= 0 : ((mm.matches ?? []) as MyMatch[]).length > 0);
   }, [router]);
@@ -122,7 +141,9 @@ function BoardContent() {
   }, [slot?.next_refill_at, loadAll]);
 
   async function confirmReveal() {
-    if (!pending || revealing) return;
+    // React may not have disabled the button before a second click arrives.
+    if (!pending || hasUsedSlot || revealInFlight.current || ledgerState.current === "recovering") return;
+    revealInFlight.current = true;
     setRevealing(true);
     setError(null);
     const controller = new AbortController();
@@ -137,11 +158,13 @@ function BoardContent() {
         body: JSON.stringify({ card_id: pending.id }),
         signal: controller.signal,
       });
+      if (res.status >= 500) throw new Error("UNCONFIRMED_REVEAL");
       const data = await res.json();
       if (res.ok) {
         if (typeof data.instagram_id !== "string" || !isContactType(data.contact_type)) {
           throw new Error("INVALID_REVEAL_RESPONSE");
         }
+        loadSeqRef.current += 1;
         setRevealed({ card: pending, contactValue: data.instagram_id, contactType: data.contact_type });
         setPending(null);
         if (slot) {
@@ -172,7 +195,7 @@ function BoardContent() {
       // The server may already have spent a choice even if its response was lost.
       // Close the busy dialog and refresh the ledger before allowing another choice.
       setPending(null);
-      revealNeedsSync.current = true;
+      ledgerState.current = "recovering";
       setHasUsedSlot(true);
       setError("선택 결과를 확인하지 못했어요. 연결을 확인한 뒤 ‘내 매칭’에서 먼저 확인해주세요.");
       setReloadKey((key) => key + 1);
@@ -181,6 +204,7 @@ function BoardContent() {
       });
     } finally {
       clearTimeout(timeout);
+      revealInFlight.current = false;
       setRevealing(false);
     }
   }
@@ -288,8 +312,8 @@ function BoardContent() {
           reloadKey={reloadKey}
           targetGender={sessionState.config.board_mode === "selectable" ? (targetGender ?? undefined) : undefined}
           onCardClick={(c) => {
-            if (revealNeedsSync.current) {
-              setError("선택 결과를 아직 확인하지 못했어요. 연결을 확인한 뒤 ‘내 매칭’에서 먼저 확인해주세요.");
+            if (ledgerState.current === "recovering" || ledgerState.current === "initial-unavailable") {
+              setError(SYNC_NOTICE);
               return;
             }
             if (hasUsedSlot) {

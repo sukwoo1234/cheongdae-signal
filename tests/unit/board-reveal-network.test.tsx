@@ -49,6 +49,111 @@ afterEach(async () => {
 });
 
 describe("card reveal network recovery", () => {
+  it("blocks duplicate confirmation in the same render and ignores Escape until resynced", async () => {
+    const original = mocks.fetch.getMockImplementation()!;
+    const post = Promise.withResolvers<Response>();
+    const check = Promise.withResolvers<Response>();
+    mocks.fetch.mockImplementation((url: string, options?: RequestInit) => {
+      if (url === "/api/matches" && options?.method === "POST") return post.promise;
+      if (url === "/api/matches/me" && matchesPost().length) return check.promise;
+      return original(url, options);
+    });
+    await act(async () => root.render(<BoardPage />));
+    await act(async () => button("카페 친구 선택").click());
+    await act(async () => {
+      const ok = button("확인하기");
+      ok.click();
+      ok.click();
+    });
+    expect(matchesPost()).toHaveLength(1);
+    const escape = () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); };
+    await act(async () => escape());
+    expect(button("확인 중...").disabled).toBe(true);
+    await act(async () => { post.reject(new TypeError("Lost response")); });
+    await act(async () => {
+      escape();
+      button("카페 친구 선택").click();
+    });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => { check.resolve(Response.json({ matches: [], slot: { remaining: 0, used: 1 } })); });
+    await act(async () => button("카페 친구 선택").click());
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.querySelector('[aria-label="선택 기회 0회 남음"]')).not.toBeNull();
+    expect(matchesPost()).toHaveLength(1);
+  });
+
+  it("ignores a failed old refresh after a newer ledger is displayed", async () => {
+    const original = mocks.fetch.getMockImplementation()!;
+    const stale = Promise.withResolvers<Response>();
+    await act(async () => root.render(<BoardPage />));
+    let held = false;
+    mocks.fetch.mockImplementation((url: string, options?: RequestInit) => {
+      if (!held && url === "/api/session") {
+        held = true;
+        return stale.promise;
+      }
+      return original(url, options);
+    });
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(held).toBe(true);
+    await act(async () => button("카페 친구 선택").click());
+    await act(async () => button("확인하기").click());
+    await act(async () => { stale.resolve(new Response(null, { status: 503 })); });
+    expect(container.querySelector('[aria-label="선택 기회 0회 남음"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("다시 시도");
+  });
+
+  it.each(["spent", "unavailable", "success"] as const)(
+    "ignores a delayed pre-selection refresh when recovery is %s",
+    async (recovery) => {
+      const original = mocks.fetch.getMockImplementation()!;
+      const delayed = Promise.withResolvers<Response>();
+      await act(async () => root.render(<BoardPage />));
+      let held = false;
+      mocks.fetch.mockImplementation((url: string, options?: RequestInit) => {
+        if (recovery === "success" && url === "/api/matches" && options?.method === "POST") {
+          remaining = 0;
+          return Promise.resolve(Response.json({ contact_type: "instagram", instagram_id: "sample" }));
+        }
+        if (url === "/api/matches/me") {
+          if (!held) {
+            held = true;
+            return delayed.promise;
+          }
+          if (recovery === "unavailable") return Promise.resolve(new Response(null, { status: 503 }));
+        }
+        return original(url, options);
+      });
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(held).toBe(true);
+      await act(async () => button("카페 친구 선택").click());
+      await act(async () => button("확인하기").click());
+      expect(matchesPost()).toHaveLength(1);
+      await act(async () => {
+        delayed.resolve(Response.json({ matches: [], slot: { remaining: 1, used: 0 } }));
+      });
+      if (recovery === "success") {
+        expect(container.querySelector('[aria-label="선택 기회 0회 남음"]')).not.toBeNull();
+        await act(async () => button("보드로 돌아가기").click());
+      }
+      await act(async () => button("카페 친구 선택").click());
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+      if (recovery !== "unavailable") {
+        expect(container.querySelector('[aria-label="선택 기회 0회 남음"]')).not.toBeNull();
+      } else {
+        expect(container.querySelector('[role="alert"]')?.textContent).toContain("아직 확인하지 못했어요");
+      }
+      expect(matchesPost()).toHaveLength(1);
+      // A genuinely later refresh can still restore a replenished choice.
+      remaining = 1;
+      mocks.fetch.mockImplementation(original);
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      await act(async () => button("카페 친구 선택").click());
+      expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+      expect(matchesPost()).toHaveLength(1);
+    },
+  );
+
   it("closes the dialog on a lost response and synchronizes the spent choice", async () => {
     await act(async () => root.render(<BoardPage />));
     await act(async () => button("카페 친구 선택").click());
@@ -81,12 +186,14 @@ describe("card reveal network recovery", () => {
     expect(matchesPost()).toHaveLength(1);
   });
 
-  it("recovers when a successful response body is interrupted", async () => {
+  it.each([200, 500])("recovers when a selection returns an incomplete or failed response (%i)", async (status) => {
     const original = mocks.fetch.getMockImplementation()!;
     mocks.fetch.mockImplementation((url: string, options?: RequestInit) => {
       if (url === "/api/matches" && options?.method === "POST") {
         remaining = 0;
-        return Promise.resolve(new Response('{"instagram_id":', { status: 200 }));
+        return Promise.resolve(status === 200
+          ? new Response('{"instagram_id":', { status })
+          : Response.json({ error: "RPC_ERROR" }, { status }));
       }
       return original(url, options);
     });
@@ -98,10 +205,11 @@ describe("card reveal network recovery", () => {
     expect(container.querySelector('[aria-label="선택 기회 0회 남음"]')).not.toBeNull();
   });
 
-  it("keeps further selections blocked if the recovery ledger request fails", async () => {
+  it("keeps a spent choice blocked across failed refreshes and a zero-count recovery", async () => {
     const original = mocks.fetch.getMockImplementation()!;
+    let unavailable = true;
     mocks.fetch.mockImplementation((url: string, options?: RequestInit) => {
-      if (url === "/api/matches/me" && matchesPost().length > 0) {
+      if (unavailable && url === "/api/matches/me" && matchesPost().length > 0) {
         return Promise.resolve(Response.json({ error: "DB_ERROR" }, { status: 500 }));
       }
       return original(url, options);
@@ -113,6 +221,60 @@ describe("card reveal network recovery", () => {
     await act(async () => button("카페 친구 선택").click());
     expect(container.querySelector('[role="dialog"]')).toBeNull();
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("아직 확인하지 못했어요");
+    unavailable = false;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(container.querySelector('[aria-label="선택 기회 0회 남음"]')).not.toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    unavailable = true;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await act(async () => button("카페 친구 선택").click());
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
     expect(matchesPost()).toHaveLength(1);
+  });
+
+  it("keeps a failed or incomplete count read distinct from a valid empty history", async () => {
+    const original = mocks.fetch.getMockImplementation()!;
+    const reads = [
+      () => Promise.reject(new TypeError("offline")),
+      () => Promise.resolve(Response.json({})),
+      () => Promise.resolve(Response.json({ matches: [], slot: null })),
+    ];
+    mocks.fetch.mockImplementation((url: string, options?: RequestInit) => {
+      if (url === "/api/matches/me" && reads.length) return reads.shift()!();
+      return original(url, options);
+    });
+    await act(async () => root.render(<BoardPage />));
+    for (let step = 0; step < 2; step++) {
+      await act(async () => button("카페 친구 선택").click());
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+      await act(async () => { window.dispatchEvent(new Event("focus")); });
+    }
+    await act(async () => button("카페 친구 선택").click());
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(matchesPost()).toHaveLength(0);
+  });
+
+  it("supports an initially count-free board but never replaces a known zero with missing data", async () => {
+    const original = mocks.fetch.getMockImplementation()!;
+    let counted = false;
+    mocks.fetch.mockImplementation((url: string, options?: RequestInit) => {
+      if (url === "/api/matches/me" && !counted) {
+        return Promise.resolve(Response.json({ matches: [], slot: null }));
+      }
+      return original(url, options);
+    });
+    await act(async () => root.render(<BoardPage />));
+    await act(async () => button("카페 친구 선택").click());
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+    await act(async () => button("취소").click());
+    counted = true;
+    remaining = 0;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    counted = false;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await act(async () => button("카페 친구 선택").click());
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.querySelector('[aria-label="선택 기회 0회 남음"]')).not.toBeNull();
+    expect(matchesPost()).toHaveLength(0);
   });
 });
