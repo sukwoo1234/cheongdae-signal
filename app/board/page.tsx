@@ -15,6 +15,20 @@ import { SeasonBoundary } from "@/components/SeasonBoundary";
 import type { BoardCard, Gender, SessionState, MyCard, MyMatch, SlotState } from "@/lib/types";
 import { isContactType, type ContactType } from "@/lib/validation/contact";
 
+const SYNC_NOTICE = "선택 결과를 아직 확인하지 못했어요. 연결을 확인한 뒤 ‘내 매칭’에서 먼저 확인해주세요.";
+const RETRY_NOTICE = "선택 결과를 아직 확인하지 못했어요. ‘내 매칭’에서 확인하거나 같은 카드를 다시 선택해주세요.";
+const RECOVERED_NOTICE = "선택이 완료됐어요. ‘내 매칭’에서 확인해주세요.";
+
+function saveUnconfirmedCard(key: string | null, cardId: string | null) {
+  if (!key) return;
+  try {
+    if (cardId) sessionStorage.setItem(key, cardId);
+    else sessionStorage.removeItem(key);
+  } catch {
+    // The board also tracks the choice in memory when storage is unavailable.
+  }
+}
+
 export default function BoardPage() {
   return <SeasonBoundary><BoardContent /></SeasonBoundary>;
 }
@@ -31,7 +45,12 @@ function BoardContent() {
   const [loadFailed, setLoadFailed] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [targetGender, setTargetGender] = useState<Gender | null>(null);
-  const revealNeedsSync = useRef(false);
+  const ledgerState = useRef<"initial" | "initial-unavailable" | "counted" | "recovering">("initial");
+  const [revealUnconfirmed, setRevealUnconfirmed] = useState(false);
+  const unconfirmedCardId = useRef<string | null>(null);
+  const unconfirmedStorageKey = useRef<string | null>(null);
+  const revealInFlight = useRef(false);
+  const loadSeqRef = useRef(0);
   const router = useRouter();
 
   const loadSession = useCallback(async () => {
@@ -51,15 +70,19 @@ function BoardContent() {
   }, [router]);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     const [sRes, mc, mm] = await Promise.all([
       fetch("/api/session"),
       fetch("/api/cards/me").then((r) => (r.ok ? r.json() : { card: null })),
-      fetch("/api/matches/me").then((r) => (r.ok ? r.json() : { matches: [], slot: null })),
+      // A failed read is not an empty history. Keep the last known count.
+      fetch("/api/matches/me").then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     if (sRes.status === 401 || sRes.status === 403) {
       router.replace("/");
       return;
     }
+    // A newer refresh or a completed choice supersedes both errors and data.
+    if (seq !== loadSeqRef.current) return;
     if (!sRes.ok) {
       // 예전에는 에러 응답 객체를 그대로 state에 넣어서, 렌더 중
       // state.config.threshold_male 접근이 TypeError로 터졌다.
@@ -67,18 +90,52 @@ function BoardContent() {
       return;
     }
     const s: SessionState = await sRes.json();
-    const ledgerSynced = mm.slot && Number.isFinite(mm.slot.remaining) && mm.slot.remaining >= 0;
-    if (revealNeedsSync.current && !ledgerSynced) {
-      setError("선택 결과를 아직 확인하지 못했어요. 연결을 확인한 뒤 ‘내 매칭’에서 먼저 확인해주세요.");
-      return;
-    }
-    if (ledgerSynced) revealNeedsSync.current = false;
+    if (seq !== loadSeqRef.current) return;
     setLoadFailed(false);
     setSessionState(s);
     setTargetGender((current) => current ?? (s.viewer_gender === "M" ? "F" : "M"));
     setMyCard(mc.card ?? null);
+
+    // Keep the unresolved card when returning from My Matches in this tab.
+    const storageKey = mc.card?.id && s.config.event_id ? JSON.stringify(["board-unconfirmed", s.config.event_id, mc.card.id]) : null;
+    if (storageKey && storageKey !== unconfirmedStorageKey.current) {
+      unconfirmedStorageKey.current = storageKey;
+      try {
+        unconfirmedCardId.current = sessionStorage.getItem(storageKey);
+      } catch {
+        // Storage can be blocked by the browser. Keep tracking the choice in memory.
+      }
+      setRevealUnconfirmed(unconfirmedCardId.current !== null);
+    }
+
+    const remaining = mm?.slot?.remaining;
+    const ledgerSynced = Number.isInteger(remaining) && remaining >= 0;
+    // Only use match history as a fallback before this board has reported a count.
+    const beforeCount = ledgerState.current === "initial" || ledgerState.current === "initial-unavailable";
+    const matches = Array.isArray(mm?.matches) ? (mm.matches as MyMatch[]) : null;
+    const matchesOnly = beforeCount && mm?.slot == null && matches !== null;
+    if (!ledgerSynced && !matchesOnly) {
+      ledgerState.current = beforeCount ? "initial-unavailable" : "recovering";
+      setHasUsedSlot(true);
+      setError(SYNC_NOTICE);
+      return;
+    }
+    const selected = unconfirmedCardId.current ? matches?.find((match) => match.card_id === unconfirmedCardId.current) : undefined;
+    // History and remaining choices are read separately. Both must reflect the choice.
+    if (selected && (matchesOnly || mm.slot.used >= selected.selection_number)) {
+      unconfirmedCardId.current = null;
+      saveUnconfirmedCard(unconfirmedStorageKey.current, null);
+      setRevealUnconfirmed(false);
+      setError((message) => message === RETRY_NOTICE ? RECOVERED_NOTICE : message);
+    } else if (unconfirmedCardId.current) {
+      setError(RETRY_NOTICE);
+    }
+    if (ledgerState.current === "recovering" || ledgerState.current === "initial-unavailable") {
+      setError((message) => (message === SYNC_NOTICE ? null : message));
+    }
+    ledgerState.current = ledgerSynced ? "counted" : "initial";
     setSlot(mm.slot ?? null);
-    setHasUsedSlot(mm.slot ? mm.slot.remaining <= 0 : ((mm.matches ?? []) as MyMatch[]).length > 0);
+    setHasUsedSlot(ledgerSynced ? remaining <= 0 : (matches?.length ?? 0) > 0);
   }, [router]);
 
   useEffect(() => {
@@ -122,7 +179,13 @@ function BoardContent() {
   }, [slot?.next_refill_at, loadAll]);
 
   async function confirmReveal() {
-    if (!pending || revealing) return;
+    // React may not have disabled the button before a second click arrives.
+    if (!pending || hasUsedSlot || revealInFlight.current) return;
+    if (ledgerState.current === "recovering" || ledgerState.current === "initial-unavailable") return;
+    const retrying = unconfirmedCardId.current !== null;
+    const storageKey = unconfirmedStorageKey.current;
+    if (retrying && unconfirmedCardId.current !== pending.id) return;
+    revealInFlight.current = true;
     setRevealing(true);
     setError(null);
     const controller = new AbortController();
@@ -137,14 +200,23 @@ function BoardContent() {
         body: JSON.stringify({ card_id: pending.id }),
         signal: controller.signal,
       });
+      if (res.status >= 500) throw new Error("UNCONFIRMED_REVEAL");
       const data = await res.json();
       if (res.ok) {
         if (typeof data.instagram_id !== "string" || !isContactType(data.contact_type)) {
           throw new Error("INVALID_REVEAL_RESPONSE");
         }
+        loadSeqRef.current += 1;
         setRevealed({ card: pending, contactValue: data.instagram_id, contactType: data.contact_type });
         setPending(null);
-        if (slot) {
+        if (retrying) {
+          unconfirmedCardId.current = null;
+          saveUnconfirmedCard(storageKey, null);
+          setRevealUnconfirmed(false);
+          setSlot(null);
+          setHasUsedSlot(true);
+          void loadAll().catch(() => setError(SYNC_NOTICE));
+        } else if (slot) {
           const remaining = Math.max(0, slot.remaining - 1);
           const baseRemaining = Math.max(0, (slot.base_remaining ?? 0) - 1);
           const bonusRemaining = Math.max(0, (slot.bonus_remaining ?? 0) - ((slot.base_remaining ?? 0) > 0 ? 0 : 1));
@@ -166,21 +238,27 @@ function BoardContent() {
           BANNED: "이용이 제한된 계정이에요",
           SEASON_CONSENT_REQUIRED: "운영 변경 안내에 동의한 뒤 이용해주세요. 새로고침하면 안내가 표시됩니다.",
         };
+        if (retrying && (data.error === "CARD_ALREADY_VIEWED" || data.error === "SLOT_ALREADY_USED")) {
+          setPending(null);
+          void loadAll().catch(() => setError(SYNC_NOTICE));
+        }
         setError(msgs[data.error] || "확인 실패");
       }
     } catch {
       // The server may already have spent a choice even if its response was lost.
-      // Close the busy dialog and refresh the ledger before allowing another choice.
+      // A read before the server commits cannot unlock other cards. Retrying this
+      // card is safe because the server allows only one match per viewer and card.
+      unconfirmedCardId.current = pending.id;
+      saveUnconfirmedCard(storageKey, pending.id);
+      setRevealUnconfirmed(true);
       setPending(null);
-      revealNeedsSync.current = true;
       setHasUsedSlot(true);
-      setError("선택 결과를 확인하지 못했어요. 연결을 확인한 뒤 ‘내 매칭’에서 먼저 확인해주세요.");
+      setError(RETRY_NOTICE);
       setReloadKey((key) => key + 1);
-      void loadAll().catch(() => {
-        setError("연결을 확인한 뒤 ‘내 매칭’에서 선택 결과를 확인해주세요.");
-      });
+      void loadAll().catch(() => setError(SYNC_NOTICE));
     } finally {
       clearTimeout(timeout);
+      revealInFlight.current = false;
       setRevealing(false);
     }
   }
@@ -224,7 +302,8 @@ function BoardContent() {
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
             <Link href="/board" className="hidden sm:block"><SignalBrand compact /></Link>
-            {slot && (
+            {revealUnconfirmed && <span className="shrink-0 text-xs text-[#526783]">선택 결과 확인 중</span>}
+            {slot && !revealUnconfirmed && (
               <span
                 aria-label={`선택 기회 ${slot.remaining}회 남음`}
                 className={`inline-flex shrink-0 rounded-full border px-2 py-1 text-[10px] font-bold ${
@@ -249,7 +328,7 @@ function BoardContent() {
           <div className="mb-4 rounded-2xl border border-white bg-white/85 px-4 py-3 text-center text-xs leading-5 text-[#526783]">
             <p><strong>매주 월요일 0시, 기본 선택권 2회 갱신</strong> · 두 보드 합산 · 미사용 기본 기회는 이월되지 않아요.</p>
             <p>카드는 계속 유지돼요. 내 카드에서 수정·숨김·다시 공개할 수 있어요.</p>
-            {slot && <p>이번 주 기본 {slot.base_remaining ?? 0}회 · 관리자 추가 {slot.bonus_remaining ?? 0}회 남음</p>}
+            {slot && !revealUnconfirmed && <p>이번 주 기본 {slot.base_remaining ?? 0}회 · 관리자 추가 {slot.bonus_remaining ?? 0}회 남음</p>}
             <p className="mt-1 text-[10px]">운영 종료: {new Date(sessionState.config.ends_at).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })} (한국시간)</p>
           </div>
         )}
@@ -288,8 +367,12 @@ function BoardContent() {
           reloadKey={reloadKey}
           targetGender={sessionState.config.board_mode === "selectable" ? (targetGender ?? undefined) : undefined}
           onCardClick={(c) => {
-            if (revealNeedsSync.current) {
-              setError("선택 결과를 아직 확인하지 못했어요. 연결을 확인한 뒤 ‘내 매칭’에서 먼저 확인해주세요.");
+            if (ledgerState.current === "recovering" || ledgerState.current === "initial-unavailable") {
+              setError(SYNC_NOTICE);
+              return;
+            }
+            if (unconfirmedCardId.current && unconfirmedCardId.current !== c.id) {
+              setError(RETRY_NOTICE);
               return;
             }
             if (hasUsedSlot) {

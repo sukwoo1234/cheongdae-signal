@@ -1,5 +1,6 @@
 "use client";
 
+import { useLayoutEffect } from "react";
 import { PetalCard } from "@/components/PetalCard";
 import { Button } from "@/components/ui/Button";
 import { PostitColor } from "@/lib/constants";
@@ -12,6 +13,19 @@ interface Props {
 }
 
 export function ConfirmModal({ card, onConfirm, onCancel, loading }: Props) {
+  useLayoutEffect(() => {
+    if (!card || loading) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.repeat || event.isComposing || event.defaultPrevented) return;
+      event.preventDefault();
+      onCancel();
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [card, loading, onCancel]);
+
   if (!card) return null;
   return (
     <div
