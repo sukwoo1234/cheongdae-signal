@@ -153,11 +153,11 @@ otp_expiry = 900
 # 로컬 개발용 인증 메일. Hosted Supabase는 Dashboard의 Authentication
 # > Email Templates에서도 같은 내용을 적용해야 한다.
 [auth.email.template.confirmation]
-subject = "청대 시그널 로그인 링크"
+subject = "청대 시그널 로그인 링크와 인증코드"
 content_path = "./supabase/templates/confirmation.html"
 
 [auth.email.template.magic_link]
-subject = "청대 시그널 로그인 링크"
+subject = "청대 시그널 로그인 링크와 인증코드"
 content_path = "./supabase/templates/magic-link.html"
 
 [auth.sms]

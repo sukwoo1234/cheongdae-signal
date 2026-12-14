@@ -4,7 +4,8 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { isAllowedCJUEmail } from "@/lib/validation/email";
 import { isConfiguredAdminEmail } from "@/lib/auth";
 import { requireAjaxRequest } from "@/lib/csrf";
-import { createLoginState, LOGIN_STATE_COOKIE, loginStateCookieOptions } from "@/lib/auth-state";
+import { isEmailCodeLoginEnabled } from "@/lib/auth-code";
+import { createLoginEmailProof, createLoginState, LOGIN_EMAIL_PROOF_COOKIE, LOGIN_STATE_COOKIE, loginStateCookieOptions } from "@/lib/auth-state";
 import {
   MAGIC_LINK_RESEND_COOLDOWN_SEC,
   MAGIC_LINK_MAX_PER_EMAIL_PER_HOUR,
@@ -119,5 +120,8 @@ export async function POST(req: Request) {
 
   const response = NextResponse.json({ ok: true });
   response.cookies.set(LOGIN_STATE_COOKIE, state, loginStateCookieOptions());
+  if (isEmailCodeLoginEnabled() && isAllowedCJUEmail(normalized)) {
+    response.cookies.set(LOGIN_EMAIL_PROOF_COOKIE, createLoginEmailProof(state, normalized), loginStateCookieOptions());
+  }
   return response;
 }
