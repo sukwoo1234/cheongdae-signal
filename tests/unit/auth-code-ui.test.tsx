@@ -41,6 +41,7 @@ afterEach(async () => {
   container.remove();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 async function enterCode(value: string) {
@@ -49,6 +50,14 @@ async function enterCode(value: string) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
+}
+
+function paste(value: string) {
+  const clipboardData = new DataTransfer();
+  clipboardData.setData("text/plain", value);
+  container.querySelector("#login-code")!.dispatchEvent(new ClipboardEvent("paste", {
+    clipboardData, bubbles: true, cancelable: true,
+  }));
 }
 
 function submit() {
@@ -83,6 +92,41 @@ describe("email code sign-in screen", () => {
     expect(mocks.replace).toHaveBeenCalledExactlyOnceWith("/board");
   });
 
+  it("shows the clipboard button and fills a formatted code without auto-submitting", async () => {
+    const readText = vi.spyOn(navigator.clipboard, "readText").mockResolvedValue("012-345\n");
+    await act(async () => root.render(<MagicLinkSent />));
+    const pasteButton = [...container.querySelectorAll("button")].find(button => button.textContent === "붙여넣기")!;
+    await act(async () => pasteButton.click());
+    expect(readText).toHaveBeenCalledOnce();
+    expect(container.querySelector<HTMLInputElement>("#login-code")?.value).toBe("012345");
+    expect(mocks.verify).not.toHaveBeenCalled();
+  });
+
+  it("uses plain paste when clipboard access is denied and rejects the wrong digit count", async () => {
+    vi.spyOn(navigator.clipboard, "readText").mockRejectedValue(new DOMException("Denied", "NotAllowedError"));
+    await act(async () => root.render(<MagicLinkSent />));
+    const pasteButton = [...container.querySelectorAll("button")].find(button => button.textContent === "붙여넣기")!;
+    await act(async () => pasteButton.click());
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("Ctrl+V");
+    await act(async () => paste("0123456"));
+    expect(container.querySelector<HTMLInputElement>("#login-code")?.value).toBe("");
+    await act(async () => paste("012 345"));
+    expect(container.querySelector<HTMLInputElement>("#login-code")?.value).toBe("012345");
+    expect(container.querySelector("[role=alert]")).toBeNull();
+  });
+
+  it("keeps the button disabled while routing after successful sign-in", async () => {
+    await act(async () => root.render(<MagicLinkSent />));
+    await enterCode("012345");
+    await act(async () => submit());
+    expect(mocks.replace).toHaveBeenCalledExactlyOnceWith("/board");
+    const button = container.querySelector<HTMLButtonElement>("button[type=submit]");
+    expect(button?.textContent).toBe("이동 중…");
+    expect(button?.disabled).toBe(true);
+    await act(async () => submit());
+    expect(mocks.fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("retries a temporary finish failure without consuming the code again", async () => {
     mocks.fetch
       .mockResolvedValueOnce(Response.json({ matches: true }))
@@ -91,6 +135,7 @@ describe("email code sign-in screen", () => {
     await enterCode("012345");
     await act(async () => submit());
     expect(mocks.replace).not.toHaveBeenCalled();
+    expect(container.querySelector("button[type=submit]")?.textContent).toBe("로그인 완료 다시 시도");
     await act(async () => submit());
     expect(mocks.verify).toHaveBeenCalledOnce();
     expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([

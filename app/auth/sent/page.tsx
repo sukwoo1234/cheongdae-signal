@@ -15,6 +15,7 @@ function SentInner() {
   const email = (params.get("email") ?? "").trim().toLowerCase();
   const canUseCode = isEmailCodeLoginEnabled() && isAllowedCJUEmail(email);
   const busy = useRef(false);
+  const codeInput = useRef<HTMLInputElement>(null);
   const [cooldown, setCooldown] = useState(60);
   const [resending, setResending] = useState(false);
   const [resent, setResent] = useState(false);
@@ -23,7 +24,8 @@ function SentInner() {
   const [captchaKey, setCaptchaKey] = useState(0);
   const [copied, setCopied] = useState(false);
   const [code, setCode] = useState("");
-  const [verifying, setVerifying] = useState(false);
+  const [submission, setSubmission] = useState<"idle" | "verifying" | "navigating">("idle");
+  const verifying = submission !== "idle";
   const [codeVerified, setCodeVerified] = useState(false);
   const [codeError, setCodeError] = useState<string | null>(null);
 
@@ -79,12 +81,34 @@ function SentInner() {
     setTimeout(() => setCopied(false), 1500);
   }
 
+  function acceptPastedCode(text: string) {
+    const digits = text.replace(/[\s-]/g, "");
+    if (!isEmailLoginCode(digits)) {
+      setCodeError("메일의 숫자 6자리만 복사해 주세요.");
+      return;
+    }
+    setCode(digits);
+    setCodeError(null);
+  }
+
+  async function pasteCode() {
+    if (busy.current || codeVerified) return;
+    codeInput.current?.focus();
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!busy.current) acceptPastedCode(text);
+    } catch {
+      if (!busy.current) setCodeError("입력란을 길게 누르거나 Ctrl+V로 붙여넣어 주세요.");
+    }
+  }
+
   async function submitCode(e: React.FormEvent) {
     e.preventDefault();
     if (!canUseCode || busy.current || (!codeVerified && !isEmailLoginCode(code))) return;
     busy.current = true;
-    setVerifying(true);
+    setSubmission("verifying");
     setCodeError(null);
+    let redirectStarted = false;
 
     try {
       if (!codeVerified) {
@@ -142,11 +166,15 @@ function SentInner() {
         throw new Error("Invalid destination");
       }
       router.replace(data.next);
+      redirectStarted = true;
+      setSubmission("navigating");
     } catch {
       setCodeError("연결에 실패했어요. 잠시 후 다시 시도해주세요.");
     } finally {
-      busy.current = false;
-      setVerifying(false);
+      if (!redirectStarted) {
+        busy.current = false;
+        setSubmission("idle");
+      }
     }
   }
 
@@ -188,11 +216,22 @@ function SentInner() {
         </div>
 
         {canUseCode && <form onSubmit={submitCode} className="mt-6 rounded-2xl border border-[#dce4ee] bg-white/75 p-4 sm:mt-5">
-          <label htmlFor="login-code" className="block text-sm font-bold text-[#17355c]">인증코드로 로그인</label>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="login-code" className="text-sm font-bold text-[#17355c]">인증코드로 로그인</label>
+            <button
+              type="button"
+              onClick={pasteCode}
+              disabled={codeVerified || verifying || resending}
+              className="min-h-9 rounded-lg px-2 text-xs font-bold text-[#245783] hover:bg-[#edf2fb] disabled:opacity-40"
+            >
+              붙여넣기
+            </button>
+          </div>
           <p className="mt-1 text-xs leading-5 text-[#6981a3]">메일에 적힌 6자리 코드를 이 화면에 입력하세요.</p>
           <div className="mt-3 flex flex-col gap-2 sm:flex-row">
             <Input
               id="login-code"
+              ref={codeInput}
               type="text"
               inputMode="numeric"
               autoComplete="one-time-code"
@@ -202,13 +241,17 @@ function SentInner() {
                 setCode(e.target.value.replace(/\D/g, "").slice(0, 6));
                 setCodeError(null);
               }}
+              onPaste={(event) => {
+                event.preventDefault();
+                acceptPastedCode(event.clipboardData.getData("text/plain"));
+              }}
               disabled={codeVerified || verifying || resending}
               aria-invalid={codeError !== null}
               aria-describedby={codeError ? "login-code-error" : undefined}
               className="h-12 flex-1 bg-white text-center text-lg font-bold tracking-[0.2em] sm:text-left"
             />
             <Button type="submit" disabled={verifying || resending || (!codeVerified && !isEmailLoginCode(code))} className="h-12 shrink-0 bg-[#123253] px-6 text-white">
-              {verifying ? "확인 중…" : codeVerified ? "로그인 완료 다시 시도" : "코드 확인"}
+              {submission === "navigating" ? "이동 중…" : verifying ? "확인 중…" : codeVerified ? "로그인 완료 다시 시도" : "코드 확인"}
             </Button>
           </div>
           {codeError && <p id="login-code-error" role="alert" className="mt-2 text-xs text-red-600">{codeError}</p>}
