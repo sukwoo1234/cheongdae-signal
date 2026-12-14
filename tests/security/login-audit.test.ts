@@ -115,6 +115,20 @@ describe("login security boundary", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("binds the school email to an HTTP-only code proof only when codes are enabled", async () => {
+    adminMock();
+    vi.stubEnv("NEXT_PUBLIC_EMAIL_CODE_LOGIN_ENABLED", "false");
+    expect((await sendLink(request())).headers.get("set-cookie")).not.toContain("cd_login_email=");
+
+    vi.stubEnv("NEXT_PUBLIC_EMAIL_CODE_LOGIN_ENABLED", "true");
+    const response = await sendLink(request());
+    const proof = response.cookies.get("cd_login_email");
+    expect(response.cookies.get("cd_login_state")).toBeDefined();
+    expect(proof).toMatchObject({ httpOnly: true, secure: true, sameSite: "lax", maxAge: 900 });
+    expect(proof?.value).toMatch(/^\d+\.[a-f0-9]{64}$/);
+    expect(response.headers.get("set-cookie")).not.toContain(student.email);
+  });
+
   it("fails closed on quota DB errors", async () => {
     const { admin } = adminMock();
     admin.rpc.mockResolvedValue({ data: null, error: { message: "DB unavailable" } });

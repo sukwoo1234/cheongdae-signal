@@ -10,6 +10,11 @@ describe.each(["magic-link.html", "confirmation.html"])("%s", (file) => {
     expect(html).not.toContain("{{ .ConfirmationURL }}");
   });
 
+  it("includes the one-time code alongside the existing link", () => {
+    expect(html.match(/{{ \.Token }}/g)).toHaveLength(1);
+    expect(html).toContain("6자리 코드");
+  });
+
   it("identifies the service as independently operated", () => {
     expect(html).toContain("청주대학교 총학생회가 주관·주최하는 공식 사업이 아닌");
     expect(html).toContain("학생 개인 운영 서비스입니다.");

@@ -2,7 +2,7 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { cookies } from "next/headers";
 import { hasMagicLinkAuthMethod, isAdminUser, isAllowedAccount } from "@/lib/auth";
-import { LOGIN_STATE_COOKIE, loginStateCookieOptions, matchesLoginState } from "@/lib/auth-state";
+import { LOGIN_EMAIL_PROOF_COOKIE, LOGIN_STATE_COOKIE, loginStateCookieOptions, matchesLoginState } from "@/lib/auth-state";
 import { createEventSubjectKey } from "@/lib/event-identity";
 import { expireRetainedAccount } from "@/lib/expire-account";
 
@@ -17,11 +17,15 @@ import { expireRetainedAccount } from "@/lib/expire-account";
  * @returns 리다이렉트할 경로
  */
 export async function finishSignIn(
-  providedState: string | null | undefined
+  providedState: string | null | undefined,
+  expectedEmail?: string,
 ): Promise<string> {
   const cookieStore = await cookies();
   const expectedState = cookieStore.get(LOGIN_STATE_COOKIE)?.value;
-  const clearState = () => cookieStore.set(LOGIN_STATE_COOKIE, "", loginStateCookieOptions(0));
+  const clearState = () => {
+    cookieStore.set(LOGIN_STATE_COOKIE, "", loginStateCookieOptions(0));
+    cookieStore.set(LOGIN_EMAIL_PROOF_COOKIE, "", loginStateCookieOptions(0));
+  };
 
   // Only the browser that initiated the magic-link request may finish sign-in.
   if (!matchesLoginState(expectedState, providedState ?? undefined)) {
@@ -47,6 +51,11 @@ export async function finishSignIn(
   }
 
   const email = user.email.toLowerCase();
+  if (expectedEmail && email !== expectedEmail) {
+    await supabase.auth.signOut({ scope: "local" }).catch(() => {});
+    clearState();
+    return "/?error=auth_failed";
+  }
   if (!isAllowedAccount(user)) {
     await supabase.auth.signOut().catch(() => {});
     clearState();

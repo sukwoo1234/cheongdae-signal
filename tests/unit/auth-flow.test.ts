@@ -109,6 +109,14 @@ describe("finishSignIn runtime boundary", () => {
     expect(client.auth.signOut).toHaveBeenCalledOnce();
   });
 
+  it("rejects another account in the email code flow before writing a profile", async () => {
+    const { signOut } = useValidSession();
+    const next = await finishSignIn("a".repeat(43), "other@cju.ac.kr");
+    expect(next).toBe("/?error=auth_failed");
+    expect(signOut).toHaveBeenCalledExactlyOnceWith({ scope: "local" });
+    expect(mocks.createAdminClient).not.toHaveBeenCalled();
+  });
+
   it("rejects a forwarded callback before creating an auth client", async () => {
     const { signOut } = useValidSession();
     const next = await finishSignIn("b".repeat(43));
